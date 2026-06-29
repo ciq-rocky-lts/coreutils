@@ -1,0 +1,115 @@
+From fec0af4aa7b27050e9a7eac2c4f6dfea5f784076 Mon Sep 17 00:00:00 2001
+From: Andrew Jorgensen <ajorgens@ciq.com>
+Date: Mon, 27 Apr 2026 15:53:04 -0700
+Subject: [PATCH] tests: skip inotify tail tests on filesystems where
+ parent-dir  removal events are not delivered
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Some container environments — notably those whose root filesystem is
+on overlayfs (Kubernetes pods, podman with the default storage driver)
+— deliver basic inotify events such as IN_MODIFY but do not propagate
+the events that `tail -F` relies on to detect the removal of a watched
+file's parent directory.  In those environments tail observes the
+file becoming inaccessible but never reports
+"directory containing watched file was removed" or
+"inotify cannot be used, reverting to polling", which leaves both
+inotify-dir-recreate.sh (testing the polling fallback) and
+inotify-rotate-resources.sh (which strace-traces tail's
+inotify_add_watch on the resulting polling iterations) unable to
+make forward progress.
+
+The existing HAVE_INOTIFY check is a compile-time guard and the
+runtime IN_MODIFY probe is too weak to detect this asymmetry — basic
+event delivery still works.  Add a probe that exactly mirrors the
+test's own setup at minimum scale: start `tail -F` on a file in a
+freshly-created directory, remove the directory, and check whether
+tail reports that it is reverting to polling within a few seconds.
+If it does not, skip the test with a clear reason.
+
+* tests/tail-2/inotify-dir-recreate.sh: Probe before the body.
+* tests/tail-2/inotify-rotate-resources.sh: Likewise, before the
+require_strace_ call.
+---
+ .../tests/tail-2/inotify-dir-recreate.sh      | 27 +++++++++++++++++++
+ .../tests/tail-2/inotify-rotate-resources.sh  | 25 +++++++++++++++++
+ 2 files changed, 52 insertions(+)
+
+diff --git a/tests/tail-2/inotify-dir-recreate.sh b/tests/tail-2/inotify-dir-recreate.sh
+index 469876b..7b57413 100755
+--- a/tests/tail-2/inotify-dir-recreate.sh
++++ b/tests/tail-2/inotify-dir-recreate.sh
+@@ -24,6 +24,33 @@ print_ver_ tail
+ grep '^#define HAVE_INOTIFY 1' "$CONFIG_HEADER" >/dev/null && is_local_dir_ . \
+   || skip_ 'inotify is not supported'
+ 
++# Probe whether tail -F can detect parent-directory removal via inotify.
++# Some container environments (e.g. those whose root is on overlayfs)
++# deliver basic inotify events but do not propagate the events tail
++# relies on to detect the removal of a watched file's parent directory.
++# Without those, this test cannot pass: tail never observes the
++# removal, never falls back to polling, and never reports the recreated
++# file.  Mirror this test's setup at minimum scale and skip if tail
++# does not detect the removal within ~5s.
++mkdir cu_probe_dir && echo probe > cu_probe_dir/file || framework_failure_
++timeout 10 tail -F cu_probe_dir/file >cu_probe_out 2>&1 & cu_probe_pid=$!
++# Wait for tail to emit the initial content; this guarantees the
++# inotify watches are in place before we remove the directory.
++for _ in 1 2 3 4 5 6 7 8 9 10; do
++  grep -q probe cu_probe_out 2>/dev/null && break
++  sleep 0.2
++done
++rm -r cu_probe_dir
++for _ in 1 2 3 4 5 6 7 8 9 10; do
++  grep -q 'reverting to polling' cu_probe_out 2>/dev/null && break
++  sleep 0.5
++done
++kill $cu_probe_pid 2>/dev/null
++wait $cu_probe_pid 2>/dev/null
++grep -q 'reverting to polling' cu_probe_out 2>/dev/null \
++  || skip_ 'inotify cannot detect parent dir removal (overlayfs/container?)'
++rm -f cu_probe_out
++
+ # Terminate any background tail process
+ cleanup_() { kill $pid 2>/dev/null && wait $pid; }
+ 
+diff --git a/tests/tail-2/inotify-rotate-resources.sh b/tests/tail-2/inotify-rotate-resources.sh
+index 6fa65ff..815eab0 100755
+--- a/tests/tail-2/inotify-rotate-resources.sh
++++ b/tests/tail-2/inotify-rotate-resources.sh
+@@ -25,6 +25,31 @@ require_local_dir_
+ grep '^#define HAVE_INOTIFY 1' "$CONFIG_HEADER" >/dev/null \
+   || skip_ 'inotify required'
+ 
++# Probe whether tail -F can detect parent-directory removal via inotify.
++# Some container environments (e.g. those whose root is on overlayfs)
++# deliver basic inotify events but do not propagate the events tail
++# relies on to detect the removal of a watched file's parent directory.
++# Without those, the strace-based loop below would never observe the
++# expected inotify_add_watch / inotify_rm_watch sequence.  Mirror the
++# test's setup at minimum scale and skip if tail does not detect the
++# removal within ~5s.
++mkdir cu_probe_dir && echo probe > cu_probe_dir/file || framework_failure_
++timeout 10 tail -F cu_probe_dir/file >cu_probe_out 2>&1 & cu_probe_pid=$!
++for _ in 1 2 3 4 5 6 7 8 9 10; do
++  grep -q probe cu_probe_out 2>/dev/null && break
++  sleep 0.2
++done
++rm -r cu_probe_dir
++for _ in 1 2 3 4 5 6 7 8 9 10; do
++  grep -q 'reverting to polling' cu_probe_out 2>/dev/null && break
++  sleep 0.5
++done
++kill $cu_probe_pid 2>/dev/null
++wait $cu_probe_pid 2>/dev/null
++grep -q 'reverting to polling' cu_probe_out 2>/dev/null \
++  || skip_ 'inotify cannot detect parent dir removal (overlayfs/container?)'
++rm -f cu_probe_out
++
+ require_strace_ 'inotify_add_watch,inotify_rm_watch'
+ 
+ check_tail_output()
+-- 
+2.54.0
+
